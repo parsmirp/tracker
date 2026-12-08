@@ -1,10 +1,13 @@
 # Item Pricing & Lead Time Lookup -- R Shiny + SQLite
 # Run with: shiny::runApp("item-pricing")
-# Packages: shiny, DBI, RSQLite, readxl   (optional: writexl -> .xlsx template download)
+# Packages: shiny, DBI, RSQLite, readxl, httr2, jsonlite, openssl   (optional: writexl -> .xlsx template download)
+# Sign-in: Microsoft Entra ID via auth.R + entra.env (Sys.setenv(AUTH_DISABLED = "true") skips it locally)
 
 library(shiny)
 library(DBI)
 library(RSQLite)
+source("auth.R", local = TRUE)   # Microsoft Entra ID sign-in (settings in entra.env)
+source("splash.R", local = TRUE) # animated start-up splash (logo files in www/splash/; SPLASH=off turns it off)
 
 options(shiny.maxRequestSize = 25 * 1024^2)
 
@@ -1219,15 +1222,443 @@ document.addEventListener('drop', function(e){
 
 css <- paste0(css_base, css_extra)
 
+MAX_ROWS <- 200   # most rows the search table draws at once
+
 tmpl_label <- if (HAVE_WRITEXL) "Download template (.xlsx)" else "Download template (.csv)"
 
-ui <- bootstrapPage(
+# ================================================================ NetSuite --
+# NetSuite -> SQLite sync. The app never calls NetSuite itself: a scheduled run of
+# netsuite_sync.R (or ns_sync() in the console) writes NetSuite items into items.sqlite as
+# rows with vendor "NetSuite", and the server refreshes when a sync changes data.
+# Console: source("app.R"); ns_selftest(); ns_probe(c("952-000002")); ns_sync(dry_run = TRUE); ns_sync()
+# Secrets live in .Renviron next to this file (never in code).
+
+if (file.exists(".Renviron")) readRenviron(".Renviron")
+suppressPackageStartupMessages({ library(httr2); library(jsonlite); library(openssl) })
+
+# ------------------------------------------------------------------ config --
+# All secrets come from .Renviron (see .Renviron.example), never from code.
+ns_cfg <- function() {
+  need <- c(account = "NS_ACCOUNT_ID", url = "NS_RESTLET_URL", script = "NS_SCRIPT_ID",
+            deploy = "NS_DEPLOY_ID", ckey = "NS_CONSUMER_KEY", csecret = "NS_CONSUMER_SECRET",
+            tkey = "NS_TOKEN_ID", tsecret = "NS_TOKEN_SECRET")
+  cfg <- lapply(need, Sys.getenv)
+  miss <- need[!nzchar(unlist(cfg))]
+  if (length(miss)) stop("Missing in .Renviron: ", paste(miss, collapse = ", "), call. = FALSE)
+  cfg$url       <- sub("\\?.*$", "", cfg$url)            # query string is added separately
+  cfg$body_hash <- !identical(tolower(Sys.getenv("NS_BODY_HASH", "true")), "false")
+  cfg$batch     <- max(1L, as.integer(Sys.getenv("NS_BATCH_SIZE", "50")))
+  cfg$mode      <- tolower(Sys.getenv("NS_ITEM_MODE", "list"))   # "list" or "all"
+  cfg$vendor    <- Sys.getenv("NS_VENDOR_LABEL", "NetSuite")
+  cfg$lead_unit <- tolower(Sys.getenv("NS_LEAD_UNIT", "days"))   # NetSuite lead time is in days
+  cfg$items_file <- Sys.getenv("NS_ITEM_LIST_FILE", "netsuite_items.txt")
+  cfg
+}
+
+# --------------------------------------------------------- OAuth 1.0 (TBA) --
+# RFC 3986 percent-encoding (only A-Z a-z 0-9 - . _ ~ stay as they are).
+pct <- function(x) vapply(as.character(x), function(s) {
+  b <- charToRaw(enc2utf8(s)); i <- as.integer(b)
+  keep <- (i >= 48 & i <= 57) | (i >= 65 & i <= 90) | (i >= 97 & i <= 122) | i %in% c(45L, 46L, 95L, 126L)
+  ch <- character(length(b))
+  ch[keep] <- rawToChar(b[keep], multiple = TRUE)
+  ch[!keep] <- sprintf("%%%02X", i[!keep])
+  paste0(ch, collapse = "")
+}, "", USE.NAMES = FALSE)
+
+# Builds the Authorization header. A new nonce + timestamp is made for every request,
+# which is why a header copied out of Postman stops working.
+ns_auth_header <- function(cfg, method, url, query = list(), body = NULL,
+                           nonce = NULL, timestamp = NULL) {
+  oauth <- c(
+    oauth_consumer_key     = cfg$ckey,
+    oauth_token            = cfg$tkey,
+    oauth_signature_method = "HMAC-SHA256",
+    oauth_timestamp        = timestamp %||% as.character(as.integer(Sys.time())),
+    oauth_nonce            = nonce %||% paste(sample(c(letters, LETTERS, 0:9), 24, TRUE), collapse = ""),
+    oauth_version          = "1.0")
+  # Postman collection has "includeBodyHash" on: hash of the exact JSON body that is sent
+  if (isTRUE(cfg$body_hash) && !is.null(body))
+    oauth["oauth_body_hash"] <- base64_encode(unclass(sha256(charToRaw(enc2utf8(body)))))
+  params <- c(oauth, unlist(query))
+  k <- pct(names(params)); v <- pct(params)
+  o <- order(k, v, method = "radix")                    # byte order, as OAuth requires
+  base <- paste(toupper(method), pct(url),
+                pct(paste0(k[o], "=", v[o], collapse = "&")), sep = "&")
+  key <- paste0(pct(cfg$csecret), "&", pct(cfg$tsecret))
+  sig <- base64_encode(unclass(sha256(charToRaw(base), key = key)))
+  hdr <- c(oauth, oauth_signature = sig)
+  paste0('OAuth realm="', cfg$account, '",',
+         paste0(names(hdr), '="', pct(hdr), '"', collapse = ","))
+}
+
+# Offline check against signatures computed with Python's oauthlib for the same inputs.
+ns_selftest <- function() {
+  cfg <- list(account = "11315770_SB1", ckey = "ck-123", csecret = "cs/secret+1",
+              tkey = "tk-456", tsecret = "ts=secret&2", body_hash = TRUE)
+  url <- "https://11315770-sb1.restlets.api.netsuite.com/app/site/hosting/restlet.nl"
+  q <- list(script = "1847", deploy = "1")
+  body <- '{"itemNumbers":["USW-48-POE","952-000002"]}'
+  sig_of <- function(h) URLdecode(sub('.*oauth_signature="([^"]+)".*', "\\1", h))
+  a <- sig_of(ns_auth_header(cfg, "POST", url, q, body, "abcDEF123", "1761836400"))
+  cfg$body_hash <- FALSE
+  b <- sig_of(ns_auth_header(cfg, "POST", url, q, body, "abcDEF123", "1761836400"))
+  ok <- c(with_body_hash    = a == "VRTwb5sgGqR0ixJikl2/qw642oBeOq3Zkioma6PGO40=",
+          without_body_hash = b == "HSV6ObowclxdUv8dXodihGCW9K9IvgVxtvJTpr+iiGc=")
+  print(ok)
+  if (all(ok)) message("Signing works. Next: ns_probe(c('USW-48-POE','952-000002'))")
+  invisible(all(ok))
+}
+
+# ------------------------------------------------------------- API call --
+# POST {"itemNumbers": [...]} to the RESTlet. Returns the parsed JSON.
+ns_call <- function(item_numbers, cfg = ns_cfg(), tries = 3, page = NULL) {
+  req_body <- list(itemNumbers = as.character(item_numbers))
+  if (!is.null(page)) req_body$page <- unbox(as.integer(page))
+  body <- as.character(toJSON(req_body))
+  q <- list(script = cfg$script, deploy = cfg$deploy)
+  for (t in seq_len(tries)) {
+    # a fresh header each try: NetSuite rejects a nonce it has already seen
+    resp <- request(cfg$url) |>
+      req_url_query(!!!q) |>
+      req_headers(Authorization = ns_auth_header(cfg, "POST", cfg$url, q, body),
+                  Accept = "application/json") |>
+      req_body_raw(body, type = "application/json") |>
+      req_timeout(120) |>
+      req_error(is_error = function(r) FALSE) |>
+      req_perform()
+    st <- resp_status(resp)
+    if (st %in% c(429, 500, 502, 503, 504) && t < tries) { Sys.sleep(10 * t); next }
+    txt <- if (resp_has_body(resp)) resp_body_string(resp) else ""
+    if (st >= 400) {
+      hint <- if (st == 401) " (check the token/consumer secrets, the account ID/realm and that the token's role can run this RESTlet)" else ""
+      stop(sprintf("NetSuite returned HTTP %d%s: %s", st, hint, substr(txt, 1, 400)), call. = FALSE)
+    }
+    out <- if (nzchar(txt)) fromJSON(txt, simplifyVector = FALSE) else list()
+    # RESTlets sometimes return the JSON as a string
+    if (is.character(out) && length(out) == 1 && grepl("^\\s*[\\[{]", out))
+      out <- fromJSON(out, simplifyVector = FALSE)
+    return(out)
+  }
+}
+
+# ------------------------------------------------------- reply -> records --
+# Finds the list of item records whatever shape the RESTlet answers in.
+ns_records <- function(x) {
+  if (!is.list(x) || !length(x)) return(list())
+  if (!is.null(names(x))) {
+    err <- x[["error"]]
+    # every requested item missing -> RESTlet answers success:false / ITEM_NOT_FOUND: no records, not a failure
+    if (is.list(err) && identical(err[["code"]], "ITEM_NOT_FOUND")) return(list())
+    if (!is.null(err) && !isFALSE(err))
+      stop("NetSuite error: ", if (is.list(err)) paste(unlist(err), collapse = " - ") else err, call. = FALSE)
+    for (k in c("items", "data", "results", "records", "result"))
+      if (is.list(x[[k]])) return(ns_records(x[[k]]))
+    if (all(vapply(x, function(v) is.list(v) && !is.null(names(v)), logical(1))))
+      return(unname(Map(function(r, k) { r[["_key"]] <- k; r }, x, names(x))))  # {"PART-1": {...}, ...}
+    return(list(x))                                                             # one record
+  }
+  Filter(function(r) is.list(r) && !is.null(names(r)), x)                       # [ {...}, {...} ]
+}
+
+ns_scalar <- function(v) {
+  if (is.null(v) || length(v) == 0) return(NA_character_)
+  if (is.list(v)) {   # NetSuite list fields look like {"value": "12", "text": "Ubiquiti"}
+    for (k in c("text", "refName", "name", "value", "id"))
+      if (!is.null(v[[k]]) && !is.list(v[[k]]) && length(v[[k]])) return(as.character(v[[k]])[1])
+    return(NA_character_)
+  }
+  as.character(v)[1]
+}
+
+# One record -> flat named character vector, nested keys joined with "_".
+ns_flat <- function(r) {
+  out <- character()
+  walk <- function(x, prefix) {
+    nm <- names(x); if (is.null(nm)) nm <- as.character(seq_along(x))
+    for (i in seq_along(x)) {
+      v <- x[[i]]; key <- if (nzchar(prefix)) paste0(prefix, "_", nm[i]) else nm[i]
+      is_ref <- is.list(v) && any(c("text", "refName", "value") %in% names(v))
+      if (is.list(v) && length(v) && !is_ref) walk(v, key) else out[[key]] <<- ns_scalar(v)
+    }
+  }
+  walk(r, "")
+  out
+}
+
+# NetSuite field name -> app field. Names are compared lower-case with punctuation removed,
+# exact matches first (in this order), then names that END with the word (nested fields,
+# only for words of 6+ letters).
+# If the probe shows a field under another name, add it to the right line.
+NS_FIELDS <- list(
+  # ByteBridge RESTlet 1847 returns the part number as "itemName" (with price + currency only)
+  part_number  = c("itemnumber", "itemname", "itemid", "partnumber", "item", "sku", "key"),
+  name         = c("displayname", "itemname", "name", "salesdescription", "purchasedescription"),
+  description  = c("description", "salesdescription", "purchasedescription", "storedescription", "detaileddescription"),
+  manufacturer = c("manufacturer", "manufacturername", "brand", "mfr", "mfg"),
+  mfr_part     = c("mpn", "manufacturerpartnumber", "mfrpartnumber", "mfgpartnumber"),
+  vendor_part  = c("vendorpartnumber", "vendorcode", "vendoritemnumber", "vendorsku"),
+  unit_price   = c("baseprice", "price", "salesprice", "unitprice", "sellprice", "onlineprice"),
+  list_price   = c("listprice", "msrp"),
+  cost_price   = c("cost", "purchaseprice", "lastpurchaseprice", "averagecost", "standardcost", "vendorcost", "unitcost"),
+  qty          = c("quantityavailable", "qtyavailable", "availablequantity", "available", "quantityonhand", "qtyonhand", "onhand"),
+  lead         = c("leadtime", "leadtimedays", "purchaseleadtime", "leadtimeweeks"),
+  pref_vendor  = c("preferredvendor", "vendorname", "vendor"),
+  currency     = c("currency", "currencycode", "currencysymbol"),
+  category     = c("category", "class", "itemcategory"),
+  moq          = c("minimumquantity", "moq", "minimumorderquantity", "minqty"),
+  internal_id  = c("internalid", "id"))
+
+ns_pick <- function(flat, field) {
+  if (!length(flat)) return(NA_character_)
+  keys <- norm_hdr(names(flat)); val <- unname(flat)
+  ok <- !is.na(val) & nzchar(trimws(val))
+  for (p in NS_FIELDS[[field]]) { w <- which(keys == p & ok); if (length(w)) return(trimws(val[w[1]])) }
+  # suffix match only for specific names, so "name" can't pick up "vendorname"
+  for (p in NS_FIELDS[[field]][nchar(NS_FIELDS[[field]]) >= 6]) {
+    w <- which(endsWith(keys, p) & ok); if (length(w)) return(trimws(val[w[1]]))
+  }
+  NA_character_
+}
+
+# One NetSuite record -> list(rec=) ready for save_item(), or list(err=, part=)
+ns_to_rec <- function(r, cfg) {
+  f <- ns_flat(r)
+  g <- function(x) ns_pick(f, x)
+  part <- g("part_number")
+  sell <- num(g("unit_price")); lst <- num(g("list_price")); cost <- num(g("cost_price"))
+  price <- if (!is.na(sell)) sell else if (!is.na(lst)) lst else cost
+  if (is.na(price)) return(list(err = "No price in the NetSuite reply", part = part))
+  # a $0 invoice price (bundled / free items) would show up as the "cheapest" vendor
+  if (price <= 0) return(list(err = "NetSuite invoice price is 0", part = part))
+  qty <- num(g("qty"))
+  # lead time: text like "1-2 weeks" is used as is; a bare number is converted from NS_LEAD_UNIT;
+  # anything else ("Drop ship") is kept as availability text
+  ld_txt <- g("lead"); avail <- NA
+  if (!is.na(ld_txt) && grepl("^[0-9.]+$", ld_txt)) {
+    ld <- num(ld_txt)
+    wk <- if (cfg$lead_unit == "weeks") ceiling(ld) else ceiling(ld / 7)
+    ld_txt <- as.character(max(wk, 0))
+  } else if (!is.na(ld_txt)) {
+    pl <- parse_lead(ld_txt)
+    if (is.null(pl) || lead_invalid(pl)) { avail <- ld_txt; ld_txt <- NA }
+  }
+  lead <- if (!is.na(qty) && qty > 0) "in stock" else ld_txt
+  pv <- g("pref_vendor"); iid <- g("internal_id")
+  cur <- toupper(g("currency"))
+  cur <- if (!is.na(cur) && grepl("^[A-Z]{3}$", cur)) cur else "USD"
+  # cost in a different currency than the price would give a wrong margin: leave it out
+  ccur <- toupper(unname(f[norm_hdr(names(f)) == "costcurrency"][1]))
+  if (!is.na(cost) && length(ccur) && !is.na(ccur) && nzchar(ccur) && ccur != cur) cost <- NA
+  nm <- g("name"); if (is.na(nm)) nm <- part
+  b <- build_rec(part = part, name = nm, mfr = g("manufacturer"), vendor = cfg$vendor,
+                 price = price, cost = cost, lead = lead, units = qty, moq = g("moq"), avail = avail,
+                 lprice = lst, vpart = g("vendor_part"), mfrpart = g("mfr_part"),
+                 qref = if (is.na(iid)) "NetSuite" else paste("NetSuite item", iid),
+                 notes = if (is.na(pv)) NA else paste("Preferred vendor in NetSuite:", pv),
+                 category = g("category"), desc = g("description"), currency = cur,
+                 sstatus = if (!is.na(qty) && qty > 0) "In stock" else NA)
+  if (!is.null(b$err)) return(list(err = b$err, part = part))
+  b
+}
+
+# --------------------------------------------------------------- probe --
+# Shows exactly what NetSuite sends back and how each record would be mapped. Writes nothing.
+ns_probe <- function(item_numbers = c("USW-48-POE", "952-000002")) {
+  cfg <- ns_cfg()
+  out <- ns_call(item_numbers, cfg)
+  cat("---- Raw reply ----\n"); cat(toJSON(out, auto_unbox = TRUE, pretty = TRUE), "\n")
+  recs <- ns_records(out)
+  cat(sprintf("\n---- %d record(s) found ----\n", length(recs)))
+  for (r in recs) {
+    f <- ns_flat(r)
+    m <- vapply(names(NS_FIELDS), function(x) ns_pick(f, x), "")
+    print(data.frame(app_field = names(m), from_netsuite = unname(m)), row.names = FALSE)
+    x <- ns_to_rec(r, cfg)
+    cat(if (!is.null(x$err)) paste("  -> would SKIP:", x$err) else "  -> OK, would import", "\n\n")
+  }
+  invisible(out)
+}
+
+# ---------------------------------------------------------------- sync --
+NS_LOG_SQL <- "
+CREATE TABLE IF NOT EXISTS sync_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT, started_at TEXT, finished_at TEXT, status TEXT,
+  requested INTEGER, returned INTEGER, new_items INTEGER, changed INTEGER,
+  unchanged INTEGER, skipped INTEGER, message TEXT)"
+
+# "all" mode: request every page of the catalog (pages start at 0).
+ns_fetch_all <- function(cfg, verbose = TRUE) {
+  recs <- list(); pg <- 0L
+  repeat {
+    out <- ns_call(character(), cfg, page = pg)
+    got <- if (is.null(out$page)) pg else as.integer(out$page)
+    if (got != pg) stop("NetSuite ignored the page number (asked for ", pg, ", got ", got, ").", call. = FALSE)
+    recs <- c(recs, ns_records(out))
+    if (verbose) message(sprintf("  page %d of %s: %d items so far", pg + 1, out$totalPages %||% "?", length(recs)))
+    if (!isTRUE(out$hasMore)) break
+    pg <- pg + 1L
+    if (!is.null(out$totalPages) && pg >= out$totalPages) break
+  }
+  recs
+}
+
+ns_item_numbers <- function(con, cfg) {
+  extra <- if (file.exists(cfg$items_file)) trimws(readLines(cfg$items_file, warn = FALSE)) else character()
+  extra <- extra[nzchar(extra) & !startsWith(extra, "#")]
+  # every part number already in the app (quotes, manual entries) is looked up too
+  db <- dbGetQuery(con, "SELECT DISTINCT part_number FROM items WHERE status <> 'draft'")$part_number
+  unique(c(extra, db))
+}
+
+# The RESTlet sends only part number + price + currency. Take the item name, manufacturer,
+# description, category and mfr part # from the newest quote/manual row for the same part.
+ns_fill_from_quotes <- function(con, rec) {
+  q <- dbGetQuery(con, "SELECT name, manufacturer, description, category, mfr_part FROM items
+                        WHERE part_number = ? AND vendor <> ? ORDER BY updated_at DESC, id DESC LIMIT 1",
+                  params = list(rec$part_number, rec$vendor))
+  if (nrow(q)) {
+    if (identical(rec$name, rec$part_number) && !blank(q$name)) rec$name <- q$name
+    for (f in c("manufacturer", "description", "category", "mfr_part"))
+      if (blank(rec[[f]]) && !blank(q[[f]])) rec[[f]] <- q[[f]]
+  }
+  # no quote names it: short name from NetSuite's description, as vendor quote imports do
+  if (identical(rec$name, rec$part_number) && !blank(rec$description))
+    rec$name <- derive_name(rec$description, rec$manufacturer, rec$part_number)
+  rec
+}
+
+ns_differs <- function(old, r) {
+  if (is.null(old) || !nrow(old)) return(TRUE)
+  d <- function(a, b) {
+    if (is.na(a) && is.na(b)) FALSE
+    else if (is.na(a) || is.na(b)) TRUE
+    else if (is.numeric(a) || is.numeric(b)) !eqn(as.numeric(a), as.numeric(b))
+    else !identical(as.character(a), as.character(b))
+  }
+  always <- c("name", "unit_price", "cost_price", "lead_min_wk", "lead_max_wk", "in_stock",
+              "stock_units", "currency", "status")
+  if_sent <- c("list_price", "manufacturer", "description", "mfr_part", "vendor_part",
+               "category", "moq", "notes", "quote_ref", "stock_status")  # kept when NetSuite sends nothing
+  any(vapply(always, function(f) d(old[[f]][1], r[[f]]), logical(1))) ||
+    any(vapply(if_sent, function(f) !is.na(r[[f]]) && d(old[[f]][1], r[[f]]), logical(1)))
+}
+
+# Pull everything from NetSuite and write the changes. Every run is logged in sync_log,
+# including runs where nothing changed (updated_at / history only move when data changes).
+ns_sync <- function(dry_run = FALSE, verbose = TRUE) {
+  started <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+  lg <- list(requested = 0L, returned = 0L, new_items = 0L, changed = 0L, unchanged = 0L,
+             skipped = 0L, status = "ok", message = "")
+  con <- dbConnect(SQLite(), DB_PATH)
+  on.exit(dbDisconnect(con))
+  dbExecute(con, "PRAGMA busy_timeout = 15000")
+  # WAL lets the app keep reading while the sync writes (keep the database on a local disk)
+  if (!identical(tolower(Sys.getenv("NS_WAL", "true")), "false"))
+    invisible(dbGetQuery(con, "PRAGMA journal_mode = WAL"))
+  dbExecute(con, NS_LOG_SQL)
+  problems <- character()
+  preview <- NULL
+
+  tryCatch({
+    cfg <- ns_cfg()
+    nums <- if (cfg$mode == "all") character() else ns_item_numbers(con, cfg)
+    if (cfg$mode != "all" && !length(nums))
+      stop("No item numbers to look up: add some to ", cfg$items_file, " (one per line).", call. = FALSE)
+    lg$requested <- length(nums)
+    recs <- if (cfg$mode == "all") ns_fetch_all(cfg, verbose) else {
+      r <- list()
+      for (b in split(nums, ceiling(seq_along(nums) / cfg$batch))) r <- c(r, ns_records(ns_call(b, cfg)))
+      r
+    }
+    lg$returned <- length(recs)
+
+    todo <- list(); seen <- character()
+    for (r in recs) {
+      x <- ns_to_rec(r, cfg)
+      if (!is.null(x$err)) {
+        lg$skipped <- lg$skipped + 1L
+        if (!is.na(x$part)) seen <- c(seen, x$part)   # returned (just skipped), so not "not returned"
+        problems <- c(problems, sprintf("%s: %s", if (is.na(x$part)) "(no part #)" else x$part, x$err))
+        next
+      }
+      rec <- x$rec
+      if (rec$part_number %in% seen) next
+      seen <- c(seen, rec$part_number)
+      rec <- ns_fill_from_quotes(con, rec)
+      old <- dbGetQuery(con, "SELECT * FROM items WHERE part_number = ? AND vendor = ?",
+                        params = list(rec$part_number, rec$vendor))
+      if (!nrow(old)) { lg$new_items <- lg$new_items + 1L; todo[[length(todo) + 1]] <- rec }
+      else if (ns_differs(old, rec)) { lg$changed <- lg$changed + 1L; todo[[length(todo) + 1]] <- rec }
+      else lg$unchanged <- lg$unchanged + 1L
+    }
+    preview <- if (length(todo)) do.call(rbind, lapply(todo, function(r)
+      data.frame(part_number = r$part_number, name = r$name, sell = r$unit_price, cost = r$cost_price,
+                 lead = lead_label(r$lead_min_wk, r$lead_max_wk, r$in_stock), stringsAsFactors = FALSE)))
+    if (!dry_run && length(todo))
+      dbWithTransaction(con, for (rec in todo) save_item(con, rec, source = "NetSuite"))
+    if (length(nums)) {
+      missing <- setdiff(nums, seen)
+      if (length(missing)) problems <- c(problems, sprintf("%d item number(s) not returned by NetSuite", length(missing)))
+    }
+  }, error = function(e) { lg$status <<- "error"; lg$message <<- conditionMessage(e) })
+
+  if (length(problems)) lg$message <- paste(c(lg$message[nzchar(lg$message)], head(problems, 20)), collapse = " | ")
+  if (dry_run) lg$status <- paste(lg$status, "(dry run)")
+  if (!dry_run)
+    dbExecute(con, "INSERT INTO sync_log (source, started_at, finished_at, status, requested, returned,
+                    new_items, changed, unchanged, skipped, message) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+              params = list("NetSuite", started, format(Sys.time(), "%Y-%m-%d %H:%M:%S"), lg$status,
+                            lg$requested, lg$returned, lg$new_items, lg$changed, lg$unchanged,
+                            lg$skipped, lg$message))
+  if (verbose) {
+    cat(sprintf("[%s] NetSuite sync %s: %d requested, %d returned, %d new, %d changed, %d unchanged, %d skipped\n",
+                started, lg$status, lg$requested, lg$returned, lg$new_items, lg$changed, lg$unchanged, lg$skipped))
+    if (nzchar(lg$message)) cat("  ", lg$message, "\n")
+    if (dry_run && !is.null(preview)) print(preview, row.names = FALSE)
+  }
+  invisible(c(lg, list(preview = preview)))
+}
+
+# Sync only when the last NetSuite run is older than `hours` (or there has never been one).
+# Called when the app starts and every 15 min while it's open. Does nothing without credentials.
+ns_sync_if_due <- function(hours = 24) {
+  if (!nzchar(Sys.getenv("NS_TOKEN_SECRET"))) return(invisible(FALSE))
+  last <- tryCatch(with_db(function(con) {
+    if (!"sync_log" %in% dbListTables(con)) return(NA_character_)
+    dbGetQuery(con, "SELECT MAX(started_at) AS t FROM sync_log WHERE source = 'NetSuite'")$t
+  }), error = function(e) NA_character_)
+  age <- if (is.na(last)) Inf else
+    as.numeric(difftime(Sys.time(), as.POSIXct(last), units = "hours"))
+  if (age < hours) return(invisible(FALSE))
+  tryCatch(ns_sync(verbose = TRUE), error = function(e) message("NetSuite sync failed: ", conditionMessage(e)))
+  invisible(TRUE)
+}
+
+# Last few sync runs, newest first.
+ns_log <- function(n = 10) with_db(function(con) {
+  if (!"sync_log" %in% dbListTables(con)) return(data.frame())
+  dbGetQuery(con, "SELECT * FROM sync_log ORDER BY id DESC LIMIT ?", params = list(n))
+})
+
+
+# The page is built per signed-in user (auth.R decides who gets it)
+user_avatar <- function(name, trade = NA, size = 28) {
+  w <- strsplit(trimws(name %||% "?"), "\\s+")[[1]]
+  div(class = "u-av", style = sprintf("width:%dpx;height:%dpx", size, size),
+      toupper(paste(substr(head(w, 2), 1, 1), collapse = "")))
+}
+ui_for <- function(user, ticket) bootstrapPage(
   title = "Item Pricing",
-  tags$head(tags$style(HTML(css)), tags$script(HTML(app_js))),
+  tags$head(tags$style(HTML(css)), tags$style(HTML(auth_css)), tags$script(HTML(app_js))),
+  splash_ui(user),   # start-up splash (splash.R): a layer on top of the page that fades away once the app is ready
+  auth_ticket_input(ticket),
 
   div(class = "topbar",
       div(class = "brand", icon_layers, "Item Pricing"),
-      uiOutput("nav", inline = TRUE)),
+      uiOutput("nav", inline = TRUE),
+      auth_user_chip(user, user_avatar)),
 
   div(class = "page",
       tabsetPanel(id = "page", type = "hidden",
@@ -1350,10 +1781,16 @@ ui <- bootstrapPage(
       fileInput("d_files", NULL, multiple = TRUE),
       fileInput("bulk_file", NULL, accept = c(".xlsx", ".xls", ".csv")))
 )
+ui <- auth_ui(ui_for)
 
 # ------------------------------------------------------------------ server --
 
 server <- function(input, output, session) {
+
+  # Entra ID: the page is only served to signed-in staff; this stops anyone talking to the server directly
+  user <- auth_session_user(session, isolate(input$auth_tok))
+  if (is.null(user)) { session$close(); return(invisible(NULL)) }
+  session$userData$user <- user
 
   ver         <- reactiveVal(0)       # bump after any write to refresh results
   lead        <- reactiveVal("all")
@@ -1367,6 +1804,20 @@ server <- function(input, output, session) {
   bulk_active <- reactiveVal(FALSE)
   prev_filter <- reactiveVal("auto")
   prev_limit  <- reactiveVal(10)
+
+  # NetSuite sync runs outside the app (netsuite_sync.R). Once a minute, check whether a sync
+  # run has written new data; if so, refresh results the same way a save does. No UI change.
+  ns_tick <- reactivePoll(60000, session,
+    checkFunc = function() tryCatch(with_db(function(con) {
+      if (!"sync_log" %in% dbListTables(con)) return(0)
+      dbGetQuery(con, "SELECT COALESCE(MAX(id), 0) AS id FROM sync_log
+                       WHERE new_items > 0 OR changed > 0")$id
+    }), error = function(e) 0),
+    valueFunc = function() Sys.time())
+  observeEvent(ns_tick(), ver(isolate(ver()) + 1), ignoreInit = TRUE)
+
+  # The app no longer runs the NetSuite sync itself (a full sync blocks the app for minutes).
+  # Run ns_sync() in the console or netsuite_sync.R on a schedule; ns_tick above picks up the new data.
 
   # ------------------------------------------------------------ navigation --
   nav_link <- function(id, label) {
@@ -1409,12 +1860,15 @@ server <- function(input, output, session) {
   })
 
   output$count <- renderText({
-    n <- nrow(results()); paste(n, if (n == 1) "item" else "items")
+    n <- nrow(results()); paste(format(n, big.mark = ","), if (n == 1) "item" else "items")
   })
 
   output$tbl <- renderUI({
     r <- results(); cur <- current()
     if (nrow(r) == 0) return(div(class = "empty", "No items match your search."))
+    # Thousands of NetSuite rows would make the browser hang: show the first MAX_ROWS only.
+    total <- nrow(r)
+    r <- head(r, MAX_ROWS)
     rows <- lapply(seq_len(nrow(r)), function(i) {
       x <- r[i, ]
       draft <- identical(x$status, "draft")
@@ -1428,7 +1882,7 @@ server <- function(input, output, session) {
                                        as.integer(x$id)),
                      x$part_number)),
         tags$td(class = "c-item", title = x$name, x$name, if (draft) span(class = "dtag", "Draft")),
-        tags$td(x$manufacturer %||% ""),
+        tags$td(if (blank(x$manufacturer)) "" else x$manufacturer),
         tags$td(x$vendor %||% ""),
         tags$td(class = "c-price", fmt_money(x$unit_price, x$currency)),
         tags$td(span(class = paste("badge-l", lead_class(x$lead_max_wk, x$in_stock)),
@@ -1441,7 +1895,12 @@ server <- function(input, output, session) {
                tags$thead(tags$tr(
                  tags$th("Part #"), tags$th("Item"), tags$th("Manufacturer"), tags$th("Vendor"),
                  tags$th(class = "right", "Unit price"), tags$th("Lead time"), tags$th("Updated"))),
-               tags$tbody(rows))
+               tags$tbody(rows),
+               if (total > MAX_ROWS)
+                 tags$tfoot(tags$tr(tags$td(colspan = 7, class = "muted",
+                   style = "padding:14px 18px;cursor:default",
+                   sprintf("Showing the first %s of %s items. Type in the search box to narrow it down.",
+                           format(MAX_ROWS, big.mark = ","), format(total, big.mark = ","))))))
   })
 
   output$panel <- renderUI({
@@ -1453,7 +1912,7 @@ server <- function(input, output, session) {
     div(class = "card panel",
         div(class = "pn", x$part_number),
         h2(x$name),
-        div(class = "mfr", x$manufacturer %||% ""),
+        div(class = "mfr", if (blank(x$manufacturer)) "" else x$manufacturer),
         div(class = "tiles",
             div(class = "tile", div(class = "tl", "Unit price"),
                 div(class = "tv mono", fmt_money(x$unit_price, cur)),
@@ -2178,4 +2637,5 @@ server <- function(input, output, session) {
 init_db()
 dir.create(ATT_DIR, showWarnings = FALSE, recursive = TRUE)
 addResourcePath("att", ATT_DIR)
+# NetSuite sync is not run from here: use ns_sync() in the console or netsuite_sync.R.
 shinyApp(ui, server)
